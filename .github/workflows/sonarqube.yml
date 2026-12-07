@@ -1,4 +1,5 @@
 name: SonarQube Cloud
+
 on:
   workflow_dispatch:
   push:
@@ -6,30 +7,92 @@ on:
       - main
   pull_request:
     types: [opened, synchronize, reopened]
+
 jobs:
   sonarqube:
     name: SonarQube
     runs-on: ubuntu-latest
+
     permissions:
       contents: read
       id-token: write
+
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - name: Descargar repositorio
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
-          fetch-depth: 0  # Shallow clones should be disabled for a better relevancy of analysis
+          fetch-depth: 0
+
+      - name: Construir imagen para pruebas
+        run: docker build -t autoparts:coverage .
+
+      - name: Generar cobertura Django
+        env:
+          DJANGO_SECRET_KEY: ${{ secrets.DJANGO_SECRET_KEY }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/sonar-coverage"
+
+          docker run --rm -i \
+            -e DJANGO_SECRET_KEY \
+            -e DJANGO_SETTINGS_MODULE=AutoParts.settings \
+            -v "$RUNNER_TEMP/sonar-coverage:/reports" \
+            autoparts:coverage sh -s <<'SCRIPT'
+          set -e
+
+          python -m pip install coverage==7.6.12
+
+          printf '[run]\nrelative_files = True\nsource = .\nparallel = True\nsigterm = True\n' > .coveragerc
+
+          python manage.py migrate --noinput
+
+          coverage run manage.py runserver 127.0.0.1:8000 --noreload > /tmp/django.log 2>&1 &
+          SERVER_PID=$!
+          trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
+
+          READY=0
+
+          for i in $(seq 1 30); do
+            if python -c 'import socket; socket.create_connection(("127.0.0.1", 8000), 1).close()' 2>/dev/null; then
+              READY=1
+              break
+            fi
+            sleep 1
+          done
+
+          if [ "$READY" -ne 1 ]; then
+            cat /tmp/django.log
+            exit 1
+          fi
+
+          coverage run manage.py test --verbosity 2
+
+          kill -TERM "$SERVER_PID"
+          wait "$SERVER_PID" || true
+          trap - EXIT
+
+          coverage combine
+          coverage report
+          coverage xml -o /reports/coverage.xml
+          SCRIPT
+
+          cp "$RUNNER_TEMP/sonar-coverage/coverage.xml" .
+          test -s coverage.xml
+
       - name: Cache SonarQube packages
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: ~/.sonar/cache
           key: ${{ runner.os }}-sonar
           restore-keys: ${{ runner.os }}-sonar
-        
-      - uses: SonarSource/sonarqube-auth-action@b372e2c2930aadfcc4f4399446da1e12772709ad # v1.2
+
+      - name: Autenticacion SonarQube OIDC
+        uses: SonarSource/sonarqube-auth-action@b372e2c2930aadfcc4f4399446da1e12772709ad
         id: auth
 
       - name: SonarQube Scan
-        uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
+        uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16
         with:
           args: >
             -Dsonar.organization=${{ steps.auth.outputs.organization }}
             -Dsonar.projectKey=${{ steps.auth.outputs.project-key }}
+            -Dsonar.python.coverage.reportPaths=coverage.xml
